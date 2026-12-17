@@ -1,170 +1,154 @@
-// Initialize Map
-const map = L.map('map').setView([30, 0], 2);
-L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '© OpenStreetMap contributors'
-}).addTo(map);
+// EasyCalculator current elevation. Load once after Leaflet.
+(() => {
+  'use strict';
+  function init() {
+    const info = document.getElementById('currentLocationInfo');
+    const recent = document.getElementById('recentLocations');
+    const button = document.querySelector('.ec-find-button');
+    if (!info || !recent) return;
+    let map, active, selected;
+    const history = [];
+    const prompt = 'Select a location to see its elevation.';
+    const element = (tag, text, className = '') => {
+      const node = document.createElement(tag);
+      node.className = className;
+      node.textContent = text;
+      return node;
+    };
 
-let currentMarkers = [];
-let currentLocationMarker = null;
-const MAX_HISTORY = 5;
-
-// Helper function to convert meters to feet
-function metersToFeet(meters) {
-    return (meters * 3.28084).toFixed(1);
-}
-
-// Helper function to format elevation display
-function formatElevation(elevationMeters) {
-    const feet = metersToFeet(elevationMeters);
-    return `${elevationMeters}m / ${feet}ft`;
-}
-
-// Current Location Function
-async function getCurrentLocation() {
-    const loader = document.querySelector('#currentLocationInfo .loading-spinner');
-    const infoDiv = document.getElementById('currentLocationInfo');
-    
-    if (!navigator.geolocation) {
-        infoDiv.innerHTML = '<div class="text-danger">Geolocation not supported</div>';
-        return;
+    function start(message) {
+      active?.abort();
+      active = new AbortController();
+      selected = null;
+      info.textContent = message;
+      return active.signal;
     }
 
-    loader.style.display = 'inline-block';
-    infoDiv.innerHTML = '<div class="d-flex align-items-center">Loading...</div>';
+    async function request(url, signal, read) {
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      signal.addEventListener('abort', cancel, {once: true});
+      const timer = setTimeout(cancel, 5500);
+      try {
+        const response = await fetch(url, {signal: controller.signal, credentials: 'omit'});
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return await read(response);
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+      }
+    }
 
-    navigator.geolocation.getCurrentPosition(async (position) => {
+    // Fallback requests a terrain tile, without sending precise coordinates.
+    async function terrain(lat, lng, signal) {
+      if (Math.abs(lat) > 85.05112878) throw new Error('Outside tile coverage');
+      const n = 2 ** 12;
+      const x = (lng + 180) / 360 * n;
+      const y = Math.min(n - 1e-8, Math.max(0,
+        (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) * n / 2));
+      const url = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/12/' +
+        Math.floor(x) + '/' + Math.floor(y) + '.png';
+      const blob = await request(url, signal, r => r.blob());
+      const img = await createImageBitmap(blob, {colorSpaceConversion: 'none'});
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 1;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, Math.floor(x % 1 * img.width), Math.floor(y % 1 * img.height),
+          1, 1, 0, 0, 1, 1);
+        const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+        const meters = r * 256 + g + b / 256 - 32768;
+        if (!a || meters < -11000 || meters > 9000) throw new Error('Missing terrain');
+        return meters;
+      } finally { img.close(); }
+    }
+
+    async function lookup(lat, lng, signal, current = false) {
+      if (signal.aborted) return;
+      const point = [lat, lng];
+      lng = ((lng + 180) % 360 + 360) % 360 - 180;
+      const coords = lat.toFixed(5) + ', ' + lng.toFixed(5);
+      info.textContent = 'Checking elevation at ' + coords + '…';
+      if (current && map) map.setView(point, 13);
+      let meters, fallback = false;
+      try {
+        const data = await request('https://api.open-elevation.com/api/v1/lookup?locations=' +
+          lat.toFixed(5) + ',' + lng.toFixed(5), signal, r => r.json());
+        const raw = data?.results?.[0]?.elevation;
+        meters = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+        if (!Number.isFinite(meters) || meters < -11000 || meters > 9000)
+          throw new Error('Invalid elevation');
+      } catch (error) {
+        if (signal.aborted) return;
+        fallback = true;
+        info.textContent = 'Checking backup terrain data…';
         try {
-            const lat = position.coords.latitude;
-            const lng = position.coords.longitude;
-            
-            // Add temporary marker
-            const tempMarker = L.marker([lat, lng], {
-                icon: L.divIcon({
-                    className: 'elevation-marker',
-                    html: '<div class="spinner-border text-primary"></div>'
-                })
-            }).addTo(map);
-
-            const elevation = await getElevation(lat, lng);
-            const elevationNum = parseFloat(elevation);
-            map.removeLayer(tempMarker);
-
-            // Update current location display
-            infoDiv.innerHTML = `
-                <div class="h4 text-dark">${formatElevation(elevationNum)}</div>
-                <div class="small">
-                    <div>Latitude: ${lat.toFixed(4)}</div>
-                    <div>Longitude: ${lng.toFixed(4)}</div>
-                </div>
-            `;
-
-            // Update map view
-            map.setView([lat, lng], 13);
-
-            // Update marker
-            if (currentLocationMarker) map.removeLayer(currentLocationMarker);
-            currentLocationMarker = L.marker([lat, lng], {
-                icon: L.divIcon({
-                    className: 'elevation-marker',
-                    html: `<div class="bg-primary fw-semibold fs-3">${formatElevation(elevationNum)}</div>`
-                })
-            }).addTo(map);
-
-            // Add to recent
-            addRecentLocation({
-                lat: lat.toFixed(4),
-                lng: lng.toFixed(4),
-                elevation: elevationNum,
-                type: 'current'
-            });
-
-        } catch (error) {
-            infoDiv.innerHTML = '<div class="text-danger">Error loading elevation</div>';
-        } finally {
-            loader.style.display = 'none';
+          meters = await terrain(lat, lng, signal);
+        } catch {
+          if (!signal.aborted) {
+            info.replaceChildren(element('div', 'Elevation unavailable for ' + coords + '. ', 'text-danger'));
+            const retry = element('button', 'Try again', 'btn btn-sm btn-outline-primary');
+            retry.type = 'button';
+            retry.onclick = () => lookup(...point, start('Retrying…'), current);
+            info.append(retry);
+          }
+          return;
         }
-    }, (error) => {
-        infoDiv.innerHTML = `<div class="text-danger">Error: ${error.message}</div>`;
-        loader.style.display = 'none';
-    });
-}
+      }
+      if (signal.aborted) return;
+      const label = meters.toFixed(1) + ' m / ' + (meters / 0.3048).toFixed(1) + ' ft';
+      const source = element('a', fallback ? 'Mapzen Terrain (AWS)' : 'Open-Elevation', 'small');
+      source.href = fallback ? 'https://github.com/tilezen/joerd/blob/master/docs/attribution.md'
+                             : 'https://open-elevation.com/';
+      info.replaceChildren(element('div', label, 'h4 text-primary'),
+        element('div', (current ? 'Current location · ' : 'Map point · ') + coords, 'small'), source);
+      const row = element('div', '', 'd-flex justify-content-between align-items-center p-2 border-bottom');
+      const details = element('div', '');
+      details.append(element('strong', label), element('div', coords, 'small text-muted'));
+      const remove = element('button', '×', 'btn btn-sm text-danger');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', 'Remove ' + coords);
+      row.append(details, remove);
+      recent.prepend(row);
+      selected = row;
+      const marker = map && L.circleMarker(point, {radius: 6, color: '#1255ad', fillOpacity: 1,
+        bubblingMouseEvents: false}).addTo(map).bindPopup(label).openPopup();
+      function discard() {
+        marker?.remove();
+        row.remove();
+        history.splice(history.indexOf(discard), 1);
+        if (selected === row) info.textContent = prompt;
+      }
+      remove.onclick = discard;
+      history.push(discard);
+      if (history.length > 5) history[0]();
+    }
 
-// Map Click Handler
-map.on('click', async (e) => {
-    const { lat, lng } = e.latlng;
-    
-    // Add temporary marker
-    const tempMarker = L.marker([lat, lng], {
-        icon: L.divIcon({
-            className: 'elevation-marker',
-            html: '<div class="spinner-border text-primary"></div>'
-        })
+    window.getCurrentLocation = () => {
+      const signal = start('Finding your location…');
+      if (!navigator.geolocation || !window.isSecureContext) {
+        info.textContent = 'Location requires HTTPS and browser support. Select a map point instead.';
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        ({coords}) => lookup(coords.latitude, coords.longitude, signal, true),
+        error => {
+          if (!signal.aborted) info.textContent = error.code === 1
+            ? 'Location access denied. Allow location access or select a point on the map.'
+            : 'Could not locate you. Try again or select a point on the map.';
+        }, {timeout: 12000, maximumAge: 30000, enableHighAccuracy: true});
+    };
+    if (button) button.onclick = window.getCurrentLocation;
+    if (!window.L) {
+      info.textContent = 'Map unavailable. Try Find My Elevation or reload the page.';
+      return;
+    }
+    map = L.map('map').setView([30, 0], 2);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19, attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
     }).addTo(map);
-
-    try {
-        const elevation = await getElevation(lat, lng);
-        const elevationNum = parseFloat(elevation);
-        map.removeLayer(tempMarker);
-
-        // Add permanent marker
-        const marker = L.marker([lat, lng], {
-            icon: L.divIcon({
-                className: 'elevation-marker',
-                html: `<div class="bg-secondary text-dark fs-4">${formatElevation(elevationNum)}</div>`
-            })
-        }).addTo(map);
-
-        // Add to recent
-        addRecentLocation({
-            lat: lat.toFixed(4),
-            lng: lng.toFixed(4),
-            elevation: elevationNum
-        });
-
-        // Manage markers
-        currentMarkers.push(marker);
-        if(currentMarkers.length > MAX_HISTORY) {
-            const oldMarker = currentMarkers.shift();
-            map.removeLayer(oldMarker);
-        }
-
-    } catch (error) {
-        map.removeLayer(tempMarker);
-        alert('Failed to get elevation data');
-    }
-});
-
-// Recent Locations
-function addRecentLocation(location) {
-    const container = document.getElementById('recentLocations');
-    const entry = document.createElement('div');
-    entry.className = 'd-flex justify-content-between align-items-center p-2 border-bottom';
-    const elevationNum = parseFloat(location.elevation);
-    entry.innerHTML = `
-        <div>
-            <strong class="${location.type === 'current' ? 'text-primary' : 'text-secondary'}">${formatElevation(elevationNum)}</strong>
-            <div class="text-muted small">${location.lat}, ${location.lng}</div>
-        </div>
-        <button class="btn btn-sm btn-link text-danger" onclick="this.parentElement.remove()">
-            <i class="fas fa-times"></i>
-        </button>
-    `;
-    container.prepend(entry);
-    
-    if(container.children.length > MAX_HISTORY) {
-        container.lastElementChild.remove();
-    }
-}
-
-// Elevation API
-async function getElevation(lat, lng) {
-    try {
-        const response = await fetch(
-            `https://api.open-elevation.com/api/v1/lookup?locations=${lat},${lng}`
-        );
-        const data = await response.json();
-        return data.results[0].elevation.toFixed(1);
-    } catch (error) {
-        throw new Error('Elevation service unavailable');
-    }
-}
+    map.on('click', ({latlng}) => lookup(latlng.lat, latlng.lng, start('Checking elevation…')));
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
